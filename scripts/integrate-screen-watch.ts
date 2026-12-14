@@ -1,0 +1,153 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildAndroidOverlayProjectFiles } from '../src/utils/androidProjectTemplate.ts';
+
+const androidRoot = path.resolve('android');
+const packageDir = path.join(androidRoot, 'app/src/main/java/com/rooksight/mobile');
+if (!fs.existsSync(path.join(androidRoot, 'app/src/main/AndroidManifest.xml'))) {
+  throw new Error('Capacitor Android project was not generated.');
+}
+fs.mkdirSync(packageDir, { recursive: true });
+
+const nativeFiles = buildAndroidOverlayProjectFiles('');
+const getNative = (suffix: string) => {
+  const entry = nativeFiles.find((file) => file.path.endsWith(suffix));
+  if (!entry) throw new Error(`Missing native overlay source: ${suffix}`);
+  return entry.content.replaceAll('com.rooksight.overlay', 'com.rooksight.mobile');
+};
+
+fs.writeFileSync(path.join(packageDir, 'OverlayService.kt'), getNative('/OverlayService.kt'));
+fs.writeFileSync(path.join(packageDir, 'OverlayArrowView.kt'), getNative('/OverlayView.kt'));
+
+const plugin = `package com.rooksight.mobile
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.result.ActivityResult
+import androidx.core.content.ContextCompat
+import com.getcapacitor.ActivityCallback
+import com.getcapacitor.JSObject
+import com.getcapacitor.Plugin
+import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.CapacitorPlugin
+
+@CapacitorPlugin(name = "ScreenWatch")
+class ScreenWatchPlugin : Plugin() {
+    private var serverUrl: String = ""
+    private var perspective: String = "auto"
+
+    @PluginMethod
+    fun start(call: PluginCall) {
+        serverUrl = call.getString("serverUrl")?.trim()?.trimEnd('/') ?: ""
+        perspective = call.getString("perspectiveHint")?.takeIf {
+            it == "white" || it == "black"
+        } ?: "auto"
+
+        if (!serverUrl.startsWith("https://")) {
+            call.reject("Enter the HTTPS URL of your hosted RookSight server first.")
+            return
+        }
+
+        if (!Settings.canDrawOverlays(context)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+            startActivityForResult(call, intent, "overlayPermissionResult")
+            return
+        }
+        requestScreenCapture(call)
+    }
+
+    @ActivityCallback
+    private fun overlayPermissionResult(call: PluginCall, result: ActivityResult) {
+        if (!Settings.canDrawOverlays(context)) {
+            call.reject("Display-over-other-apps permission was not granted.")
+            return
+        }
+        requestScreenCapture(call)
+    }
+
+    private fun requestScreenCapture(call: PluginCall) {
+        val manager = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        startActivityForResult(call, manager.createScreenCaptureIntent(), "screenCaptureResult")
+    }
+
+    @ActivityCallback
+    private fun screenCaptureResult(call: PluginCall, result: ActivityResult) {
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) {
+            call.reject("Screen capture permission was cancelled.")
+            return
+        }
+
+        val serviceIntent = Intent(context, OverlayService::class.java).apply {
+            putExtra("RESULT_CODE", result.resultCode)
+            putExtra("RESULT_DATA", data)
+            putExtra("SERVER_URL", serverUrl)
+            putExtra("PERSPECTIVE", perspective)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(context, serviceIntent)
+            } else {
+                context.startService(serviceIntent)
+            }
+            call.resolve(JSObject().put("started", true))
+        } catch (error: Exception) {
+            call.reject("Could not start screen watch: ${error.message}", error)
+        }
+    }
+
+    @PluginMethod
+    fun stop(call: PluginCall) {
+        context.stopService(Intent(context, OverlayService::class.java))
+        call.resolve(JSObject().put("stopped", true))
+    }
+}
+`;
+
+fs.writeFileSync(path.join(packageDir, 'ScreenWatchPlugin.kt'), plugin);
+
+const mainActivity = `package com.rooksight.mobile;
+
+import android.os.Bundle;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(ScreenWatchPlugin.class);
+        super.onCreate(savedInstanceState);
+    }
+}
+`;
+fs.writeFileSync(path.join(packageDir, 'MainActivity.java'), mainActivity);
+
+const manifestPath = path.join(androidRoot, 'app/src/main/AndroidManifest.xml');
+let manifest = fs.readFileSync(manifestPath, 'utf8');
+const permissions = [
+  '    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />',
+  '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+  '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />',
+];
+for (const permission of permissions) {
+  const name = permission.match(/android:name="([^"]+)"/)?.[1];
+  if (name && !manifest.includes(name)) {
+    manifest = manifest.replace('<application', permission + '\\n    <application');
+  }
+}
+if (!manifest.includes('android:name=".OverlayService"')) {
+  manifest = manifest.replace(
+    '</application>',
+    '        <service android:name=".OverlayService" android:enabled="true" android:exported="false" android:foregroundServiceType="mediaProjection" />\\n    </application>'
+  );
+}
+fs.writeFileSync(manifestPath, manifest);
+console.log('Integrated native Android MediaProjection screen watch into Capacitor app.');
