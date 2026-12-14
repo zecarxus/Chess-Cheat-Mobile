@@ -5,7 +5,7 @@ const API_BASE_STORAGE_KEY = 'rooksight_api_base_url_v1';
 export function getApiBaseUrl(): string {
   try {
     const saved = localStorage.getItem(API_BASE_STORAGE_KEY)?.trim();
-    if (saved) return saved.replace(/\\/+$/, '');
+    if (saved) return saved.replace(/\/+$/, '');
   } catch {
     // Storage may be unavailable in private browsing contexts.
   }
@@ -13,8 +13,8 @@ export function getApiBaseUrl(): string {
 }
 
 export function saveApiBaseUrl(value: string): string {
-  const cleaned = value.trim().replace(/\\/+$/, '');
-  if (!/^https:\\/\\//i.test(cleaned)) {
+  const cleaned = value.trim().replace(/\/+$/, '');
+  if (!/^https:\/\//i.test(cleaned)) {
     throw new Error('Enter a valid HTTPS server URL.');
   }
   const parsed = new URL(cleaned);
@@ -30,5 +30,5 @@ export function apiEndpoint(path: string): string {
   if (!base) {
     throw new Error('Set your hosted RookSight server URL in Live Overlay settings before scanning.');
   }
-  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+  return base + (path.startsWith('/') ? path : '/' + path);
 }
