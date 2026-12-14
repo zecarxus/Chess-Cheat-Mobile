@@ -103,7 +103,7 @@ class ScreenWatchPlugin : Plugin() {
             resultPayload.put("started", true)
             call.resolve(resultPayload)
         } catch (error: Exception) {
-            call.reject("Could not start screen watch: \${error.message}", error)
+            call.reject("Could not start screen watch: " + (error.message ?: "unknown error"))
         }
     }
 
