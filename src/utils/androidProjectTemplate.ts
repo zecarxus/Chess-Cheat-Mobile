@@ -730,7 +730,7 @@ class OverlayService : Service() {
             val trimmed = responseText.trim()
             if (!trimmed.startsWith("{")) {
                 val preview = trimmed
-                    .replace(Regex("\\s+"), " ")
+                    .replace(Regex("\\\\s+"), " ")
                     .take(110)
                 val hint = if (trimmed.startsWith("<")) {
                     "The server returned an HTML page instead of JSON. Check that the saved URL points to the RookSight backend (not a static website or app page)."
