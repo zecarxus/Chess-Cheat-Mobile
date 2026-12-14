@@ -726,8 +726,24 @@ class OverlayService : Service() {
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             val status = conn.responseCode
             val responseStream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val responseText = responseStream?.bufferedReader()?.use { it.readText() } ?: "{}"
-            val response = JSONObject(responseText)
+            val responseText = responseStream?.bufferedReader()?.use { it.readText() } ?: ""
+            val trimmed = responseText.trim()
+            if (!trimmed.startsWith("{")) {
+                val preview = trimmed
+                    .replace(Regex("\\s+"), " ")
+                    .take(110)
+                val hint = if (trimmed.startsWith("<")) {
+                    "The server returned an HTML page instead of JSON. Check that the saved URL points to the RookSight backend (not a static website or app page)."
+                } else {
+                    "The server returned an unexpected response instead of JSON."
+                }
+                throw IllegalStateException("$hint HTTP $status: $preview")
+            }
+            val response = try {
+                JSONObject(trimmed)
+            } catch (error: Exception) {
+                throw IllegalStateException("The RookSight server returned invalid JSON (HTTP $status).")
+            }
             if (status !in 200..299) {
                 val reason = response.optString("error", "HTTP $status")
                 throw IllegalStateException(reason)
