@@ -18,13 +18,35 @@ const SAMPLE_BOARDS = [
   },
 ];
 
+
+async function readScanResponse(res: Response): Promise<ScanBoardResponse> {
+  const contentType = res.headers.get('content-type') || '';
+  const body = await res.text();
+  if (!contentType.toLowerCase().includes('application/json')) {
+    if (body.trimStart().startsWith('<')) {
+      throw new Error(
+        'The scan server returned a webpage instead of JSON. Check that the saved server URL is https://rooksight-api.onrender.com.'
+      );
+    }
+    throw new Error(`Unexpected server response (HTTP ${res.status}). Please retry.`);
+  }
+  let data: (ScanBoardResponse & { error?: string }) | null = null;
+  try {
+    data = JSON.parse(body) as ScanBoardResponse & { error?: string };
+  } catch {
+    throw new Error('The scan server returned invalid JSON. Please retry in a moment.');
+  }
+  if (!res.ok) throw new Error(data.error || `Scan failed (HTTP ${res.status}).`);
+  return data;
+}
+
 interface BoardScannerProps {
   onScanComplete: (result: ScanBoardResponse, previewDataUrl: string) => void;
 }
 
 async function compressImageToBase64(
   source: Blob | HTMLVideoElement,
-  maxDim = 1200
+  maxDim = 960
 ): Promise<{ dataUrl: string; mimeType: string }> {
   const canvas = document.createElement('canvas');
   let width = 0;
@@ -41,7 +63,7 @@ async function compressImageToBase64(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas not supported');
     ctx.drawImage(source, 0, 0, targetW, targetH);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
     return { dataUrl, mimeType: 'image/jpeg' };
   }
 
@@ -63,7 +85,7 @@ async function compressImageToBase64(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas not supported');
     ctx.drawImage(img, 0, 0, targetW, targetH);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
     return { dataUrl, mimeType: 'image/jpeg' };
   } finally {
     URL.revokeObjectURL(bitmapUrl);
@@ -113,10 +135,7 @@ export const BoardScanner: React.FC<BoardScannerProps> = ({ onScanComplete }) =>
           perspectiveHint,
         }),
       });
-      const data = (await res.json()) as ScanBoardResponse & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not analyze chessboard image.');
-      }
+      const data = await readScanResponse(res);
       onScanComplete(data, dataUrl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Scan request failed.';
