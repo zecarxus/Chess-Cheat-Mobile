@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "scripts/**"
       - "public/**"
       - "index.html"
       - "package.json"
@@ -53,6 +54,9 @@ jobs:
 
       - name: Copy web build into Android project
         run: npx cap sync android
+
+      - name: Integrate native Android screen watch
+        run: npx tsx scripts/integrate-screen-watch.ts
 
       - name: Build APK
         working-directory: android
