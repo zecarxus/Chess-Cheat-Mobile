@@ -22,6 +22,27 @@ import { ScreenWatch } from '../utils/screenWatch';
 
 type CaptureSource = 'camera' | 'screen';
 
+async function readOverlayScanResponse(res: Response): Promise<ScanBoardResponse> {
+  const contentType = res.headers.get('content-type') || '';
+  const body = await res.text();
+  if (!contentType.toLowerCase().includes('application/json')) {
+    if (body.trimStart().startsWith('<')) {
+      throw new Error(
+        'The scan server returned a webpage instead of JSON. Check that your saved server URL points to your RookSight backend.'
+      );
+    }
+    throw new Error(`Unexpected server response (HTTP ${res.status}). Please retry.`);
+  }
+  let data: (ScanBoardResponse & { error?: string }) | null = null;
+  try {
+    data = JSON.parse(body) as ScanBoardResponse & { error?: string };
+  } catch {
+    throw new Error('The scan server returned invalid JSON. Please retry in a moment.');
+  }
+  if (!res.ok) throw new Error(data.error || `Could not detect a chessboard (HTTP ${res.status}).`);
+  return data;
+}
+
 interface LiveOverlayProps {
   fen: string;
   orientation: BoardOrientation;
@@ -198,10 +219,7 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
           perspectiveHint,
         }),
       });
-      const data = (await res.json()) as ScanBoardResponse & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not detect a chessboard.');
-      }
+      const data = await readOverlayScanResponse(res);
 
       if (snapshotSample) {
         lastScannedSampleRef.current = snapshotSample;
@@ -364,8 +382,7 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
           perspectiveHint,
         }),
       });
-      const data = (await res.json()) as ScanBoardResponse & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not detect board in screenshot.');
+      const data = await readOverlayScanResponse(res);
       setLastSummary(data.summary);
       setWatchStatus('Screenshot synced');
       onDetectedPosition(data);
@@ -545,7 +562,7 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
               setApiBaseUrl(event.target.value);
               setApiUrlSaved(false);
             }}
-            placeholder="https://your-rooksight-server"
+            placeholder="https://rooksight-api.onrender.com"
             className="w-full min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-emerald-500"
           />
           <button

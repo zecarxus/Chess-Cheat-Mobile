@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import type { EngineAnalysis, EngineLine, EngineSpeed } from '../types/chess';
+import { apiEndpoint } from '../utils/api';
+import {
+  buildEngineLinesFromPvMap,
+  parseUciInfoLine,
+  type ParsedUciInfo,
+} from './uciParser';
 
 const SPEED_BUDGET_MS: Record<EngineSpeed, number> = {
   quick: 350,
-  balanced: 1100,
-  deep: 2600,
+  balanced: 800,
+  deep: 1500,
 };
 
 function getGameOverState(fen: string): EngineAnalysis['gameOver'] {
@@ -40,7 +46,10 @@ export function useChessEngine(
   fen: string,
   options: { speed: EngineSpeed; multiPv: number; enabled: boolean }
 ) {
-  const workerRef = useRef<Worker | null>(null);
+  const sfWorkerRef = useRef<Worker | null>(null);
+  const sfReadyRef = useRef<boolean>(false);
+  const sfFailedRef = useRef<boolean>(false);
+  const fallbackWorkerRef = useRef<Worker | null>(null);
   const jobIdRef = useRef(0);
 
   const [analysis, setAnalysis] = useState<EngineAnalysis>({
@@ -49,21 +58,76 @@ export function useChessEngine(
     nodes: 0,
     nps: 0,
     elapsedMs: 0,
-    source: 'local',
+    source: 'stockfish',
     isSearching: false,
     lines: [],
     gameOver: getGameOverState(fen),
   });
 
+  // Always keep lightweight fallback worker ready for instant offline backup
   useEffect(() => {
-    const worker = new Worker(new URL('./chessWorker.ts', import.meta.url), {
+    const fb = new Worker(new URL('./chessWorker.ts', import.meta.url), {
       type: 'module',
     });
-    workerRef.current = worker;
+    fallbackWorkerRef.current = fb;
     return () => {
-      worker.terminate();
-      workerRef.current = null;
+      fb.terminate();
+      fallbackWorkerRef.current = null;
     };
+  }, []);
+
+  // Initialize Stockfish 15 WASM Web Worker when SharedArrayBuffer is available
+  useEffect(() => {
+    const hasSab =
+      typeof SharedArrayBuffer !== 'undefined' &&
+      (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
+
+    if (!hasSab) {
+      sfFailedRef.current = true;
+      return;
+    }
+
+    try {
+      const sf = new Worker('/stockfish/stockfish.js');
+      sfWorkerRef.current = sf;
+      sfReadyRef.current = false;
+
+      const onBoot = (e: MessageEvent<string>) => {
+        const line = typeof e.data === 'string' ? e.data.trim() : '';
+        if (line === 'uciok') {
+          sf.postMessage('setoption name Threads value 1');
+          sf.postMessage('setoption name Hash value 32');
+          sf.postMessage('isready');
+        } else if (line === 'readyok') {
+          sfReadyRef.current = true;
+        }
+      };
+
+      const onError = () => {
+        sfFailedRef.current = true;
+        sfReadyRef.current = false;
+        try {
+          sf.terminate();
+        } catch {
+          // Ignore terminate error
+        }
+        sfWorkerRef.current = null;
+      };
+
+      sf.addEventListener('message', onBoot);
+      sf.addEventListener('error', onError);
+      sf.postMessage('uci');
+
+      return () => {
+        sf.removeEventListener('message', onBoot);
+        sf.removeEventListener('error', onError);
+        sf.terminate();
+        sfWorkerRef.current = null;
+        sfReadyRef.current = false;
+      };
+    } catch {
+      sfFailedRef.current = true;
+    }
   }, []);
 
   useEffect(() => {
@@ -75,7 +139,7 @@ export function useChessEngine(
         nodes: 0,
         nps: 0,
         elapsedMs: 0,
-        source: 'local',
+        source: 'stockfish',
         isSearching: false,
         lines: [],
         gameOver,
@@ -84,8 +148,10 @@ export function useChessEngine(
     }
 
     const jobId = ++jobIdRef.current;
-    const worker = workerRef.current;
-    if (!worker) return;
+    const budgetMs = SPEED_BUDGET_MS[options.speed];
+    const sideToMove: 'w' | 'b' = fen.split(' ')[1] === 'b' ? 'b' : 'w';
+    const engineAbortController = new AbortController();
+    const cloudAbortController = new AbortController();
 
     setAnalysis((prev) => ({
       ...prev,
@@ -94,7 +160,87 @@ export function useChessEngine(
       gameOver,
     }));
 
-    const handleMessage = (
+    let sfStartedInWorker = false;
+    const sfWorker = sfWorkerRef.current;
+    const pvMap = new Map<number, ParsedUciInfo>();
+    const startedAt = performance.now();
+    let maxDepth = 0;
+    let maxNodes = 0;
+    let maxNps = 0;
+    let lastEmitAt = 0;
+
+    const handleSfMessage = (e: MessageEvent<string>) => {
+      if (jobIdRef.current !== jobId) return;
+      const line = typeof e.data === 'string' ? e.data.trim() : '';
+      if (!line) return;
+
+      if (line.startsWith('info ')) {
+        const parsed = parseUciInfoLine(line, sideToMove);
+        if (!parsed) return;
+        const existing = pvMap.get(parsed.multipv);
+        if (
+          !existing ||
+          parsed.depth > existing.depth ||
+          (parsed.depth === existing.depth && !parsed.isBound)
+        ) {
+          pvMap.set(parsed.multipv, parsed);
+        }
+        if (parsed.depth > maxDepth) maxDepth = parsed.depth;
+        if (parsed.nodes > maxNodes) maxNodes = parsed.nodes;
+        if (parsed.nps > maxNps) maxNps = parsed.nps;
+
+        const now = performance.now();
+        if (now - lastEmitAt > 90) {
+          lastEmitAt = now;
+          const lines = buildEngineLinesFromPvMap(fen, pvMap, options.multiPv);
+          if (lines.length > 0) {
+            setAnalysis((prev) => {
+              if (prev.source === 'cloud' && prev.fen === fen) return prev;
+              return {
+                fen,
+                depth: maxDepth,
+                nodes: maxNodes,
+                nps: maxNps,
+                elapsedMs: Math.max(1, Math.round(now - startedAt)),
+                source: 'stockfish',
+                isSearching: true,
+                lines,
+                gameOver,
+              };
+            });
+          }
+        }
+      } else if (line.startsWith('bestmove ')) {
+        const lines = buildEngineLinesFromPvMap(fen, pvMap, options.multiPv);
+        setAnalysis((prev) => {
+          if (prev.source === 'cloud' && prev.fen === fen) return prev;
+          return {
+            fen,
+            depth: maxDepth || prev.depth,
+            nodes: maxNodes || prev.nodes,
+            nps: maxNps || prev.nps,
+            elapsedMs: Math.max(1, Math.round(performance.now() - startedAt)),
+            source: 'stockfish',
+            isSearching: false,
+            lines: lines.length > 0 ? lines : prev.lines,
+            gameOver,
+          };
+        });
+      }
+    };
+
+    if (sfWorker && !sfFailedRef.current) {
+      sfStartedInWorker = true;
+      sfWorker.addEventListener('message', handleSfMessage);
+      sfWorker.postMessage('stop');
+      sfWorker.postMessage(`setoption name MultiPV value ${options.multiPv}`);
+      sfWorker.postMessage(`position fen ${fen}`);
+      sfWorker.postMessage(`go movetime ${budgetMs} depth 16`);
+    }
+
+    // Fallback worker for instant offline preview when WASM worker isn't running
+    const fbWorker = fallbackWorkerRef.current;
+    const handleFbMessage = (
       e: MessageEvent<{
         jobId: number;
         done?: boolean;
@@ -107,13 +253,13 @@ export function useChessEngine(
       }>
     ) => {
       if (e.data.jobId !== jobId) return;
-      if (e.data.error) {
-        setAnalysis((prev) => ({ ...prev, isSearching: false }));
-        return;
-      }
+      if (e.data.error) return;
       setAnalysis((prev) => {
-        // Don't overwrite a superior cloud eval with shallower local updates
-        if (prev.source === 'cloud' && prev.fen === fen && !e.data.done) {
+        if (
+          (prev.source === 'cloud' || prev.source === 'stockfish') &&
+          prev.fen === fen &&
+          prev.lines.length > 0
+        ) {
           return prev;
         }
         return {
@@ -123,102 +269,176 @@ export function useChessEngine(
           nps: e.data.nps ?? prev.nps,
           elapsedMs: e.data.elapsedMs ?? prev.elapsedMs,
           source: 'local',
-          isSearching: !e.data.done,
+          isSearching: !e.data.done && prev.isSearching,
           lines: e.data.lines ?? prev.lines,
           gameOver,
         };
       });
     };
 
-    worker.addEventListener('message', handleMessage);
-    worker.postMessage({
-      jobId,
-      fen,
-      timeBudgetMs: SPEED_BUDGET_MS[options.speed],
-      multiPv: options.multiPv,
-    });
+    if (!sfStartedInWorker && fbWorker) {
+      fbWorker.addEventListener('message', handleFbMessage);
+      fbWorker.postMessage({
+        jobId,
+        fen,
+        timeBudgetMs: 260,
+        multiPv: options.multiPv,
+      });
+
+      // Run Stockfish 15 on the server backend whenever browser SharedArrayBuffer isn't active
+      let bestMoveUrl = '';
+      try {
+        bestMoveUrl = apiEndpoint('/api/best-move');
+      } catch {
+        bestMoveUrl = '';
+      }
+
+      if (bestMoveUrl) {
+        fetch(bestMoveUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fen,
+            timeBudgetMs: budgetMs,
+            multiPv: options.multiPv,
+          }),
+          signal: engineAbortController.signal,
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then(
+            (
+              data: {
+                engine?: string;
+                depth?: number;
+                nodes?: number;
+                nps?: number;
+                elapsedMs?: number;
+                lines?: EngineLine[];
+              } | null
+            ) => {
+              if (!data || !Array.isArray(data.lines) || data.lines.length === 0) return;
+              if (jobIdRef.current !== jobId) return;
+              setAnalysis((prev) => {
+                if (prev.source === 'cloud' && prev.fen === fen) return prev;
+                return {
+                  fen,
+                  depth: data.depth ?? prev.depth,
+                  nodes: data.nodes ?? prev.nodes,
+                  nps: data.nps ?? prev.nps,
+                  elapsedMs: data.elapsedMs ?? prev.elapsedMs,
+                  source: data.engine === 'stockfish15' ? 'stockfish' : 'local',
+                  isSearching: false,
+                  lines: data.lines!,
+                  gameOver,
+                };
+              });
+            }
+          )
+          .catch(() => {
+            if (jobIdRef.current === jobId) {
+              setAnalysis((prev) => ({ ...prev, isSearching: false }));
+            }
+          });
+      }
+    }
 
     // Optional Lichess Cloud Eval enhancement when online
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 1400);
-
+    const cloudTimeout = window.setTimeout(() => cloudAbortController.abort(), 1600);
     if (typeof navigator !== 'undefined' && navigator.onLine) {
       fetch(
         `https://lichess.org/api/cloud-eval?fen=${encodeURIComponent(fen)}&multiPv=${options.multiPv}`,
-        { signal: controller.signal }
+        { signal: cloudAbortController.signal }
       )
         .then((res) => (res.ok ? res.json() : null))
-        .then((data: {
-          depth?: number;
-          knodes?: number;
-          pvs?: Array<{ moves: string; cp?: number; mate?: number }>;
-        } | null) => {
-          if (!data || !Array.isArray(data.pvs) || data.pvs.length === 0) return;
-          if (jobIdRef.current !== jobId) return;
+        .then(
+          (
+            data: {
+              depth?: number;
+              knodes?: number;
+              pvs?: Array<{ moves: string; cp?: number; mate?: number }>;
+            } | null
+          ) => {
+            if (!data || !Array.isArray(data.pvs) || data.pvs.length === 0) return;
+            if (jobIdRef.current !== jobId) return;
 
-          const cloudLines: EngineLine[] = [];
-          data.pvs.slice(0, options.multiPv).forEach((pv, idx) => {
-            const uciMoves = pv.moves.trim().split(/\s+/).filter(Boolean);
-            if (uciMoves.length === 0) return;
-            const chess = new Chess(fen);
-            const pvSan: string[] = [];
-            for (const u of uciMoves.slice(0, 6)) {
-              try {
-                const mv = chess.move({
-                  from: u.slice(0, 2),
-                  to: u.slice(2, 4),
-                  promotion: u[4] || undefined,
-                });
-                if (!mv) break;
-                pvSan.push(mv.san);
-              } catch {
-                break;
+            const cloudLines: EngineLine[] = [];
+            data.pvs.slice(0, options.multiPv).forEach((pv, idx) => {
+              const uciMoves = pv.moves.trim().split(/\s+/).filter(Boolean);
+              if (uciMoves.length === 0) return;
+              const chess = new Chess(fen);
+              const pvSan: string[] = [];
+              for (const u of uciMoves.slice(0, 6)) {
+                try {
+                  const mv = chess.move({
+                    from: u.slice(0, 2),
+                    to: u.slice(2, 4),
+                    promotion: u[4] || undefined,
+                  });
+                  if (!mv) break;
+                  pvSan.push(mv.san);
+                } catch {
+                  break;
+                }
               }
-            }
-            if (pvSan.length === 0) return;
-            const firstUci = uciMoves[0];
-            cloudLines.push({
-              rank: idx + 1,
-              uci: firstUci,
-              san: pvSan[0],
-              from: firstUci.slice(0, 2),
-              to: firstUci.slice(2, 4),
-              promotion: firstUci[4] || undefined,
-              scoreCp: typeof pv.cp === 'number' ? pv.cp : pv.mate ? (pv.mate > 0 ? 30000 : -30000) : 0,
-              mateIn: typeof pv.mate === 'number' ? pv.mate : null,
-              pvSan,
-              pvUci: uciMoves.slice(0, 6),
+              if (pvSan.length === 0) return;
+              const firstUci = uciMoves[0];
+              cloudLines.push({
+                rank: idx + 1,
+                uci: firstUci,
+                san: pvSan[0],
+                from: firstUci.slice(0, 2),
+                to: firstUci.slice(2, 4),
+                promotion: firstUci[4] || undefined,
+                scoreCp:
+                  typeof pv.cp === 'number'
+                    ? pv.cp
+                    : pv.mate
+                      ? pv.mate > 0
+                        ? 30000
+                        : -30000
+                      : 0,
+                mateIn: typeof pv.mate === 'number' ? pv.mate : null,
+                pvSan,
+                pvUci: uciMoves.slice(0, 6),
+              });
             });
-          });
 
-          if (cloudLines.length > 0 && jobIdRef.current === jobId) {
-            setAnalysis({
-              fen,
-              depth: data.depth ?? 30,
-              nodes: (data.knodes ?? 1000) * 1000,
-              nps: 0,
-              elapsedMs: 120,
-              source: 'cloud',
-              isSearching: false,
-              lines: cloudLines,
-              gameOver,
-            });
+            if (cloudLines.length > 0 && jobIdRef.current === jobId) {
+              setAnalysis({
+                fen,
+                depth: data.depth ?? 30,
+                nodes: (data.knodes ?? 1000) * 1000,
+                nps: 0,
+                elapsedMs: 120,
+                source: 'cloud',
+                isSearching: false,
+                lines: cloudLines,
+                gameOver,
+              });
+            }
           }
-        })
+        )
         .catch(() => {
-          // Offline or position not in cloud table -> local engine handles it cleanly
+          // Stockfish 15 handles it cleanly
         })
         .finally(() => {
-          window.clearTimeout(timeout);
+          window.clearTimeout(cloudTimeout);
         });
     } else {
-      window.clearTimeout(timeout);
+      window.clearTimeout(cloudTimeout);
     }
 
     return () => {
-      worker.removeEventListener('message', handleMessage);
-      controller.abort();
-      window.clearTimeout(timeout);
+      if (sfStartedInWorker && sfWorker) {
+        sfWorker.removeEventListener('message', handleSfMessage);
+        sfWorker.postMessage('stop');
+      }
+      if (fbWorker) {
+        fbWorker.removeEventListener('message', handleFbMessage);
+      }
+      engineAbortController.abort();
+      cloudAbortController.abort();
+      window.clearTimeout(cloudTimeout);
     };
   }, [fen, options.speed, options.multiPv, options.enabled]);
 

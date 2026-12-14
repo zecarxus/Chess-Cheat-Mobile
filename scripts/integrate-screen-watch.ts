@@ -13,7 +13,11 @@ const nativeFiles = buildAndroidOverlayProjectFiles('');
 const getNative = (suffix: string) => {
   const entry = nativeFiles.find((file) => file.path.endsWith(suffix));
   if (!entry) throw new Error(`Missing native overlay source: ${suffix}`);
-  return entry.content.replaceAll('com.rooksight.overlay', 'com.rooksight.mobile');
+  const text =
+    typeof entry.content === 'string'
+      ? entry.content
+      : Buffer.from(entry.content).toString('utf8');
+  return text.replaceAll('com.rooksight.overlay', 'com.rooksight.mobile');
 };
 
 fs.writeFileSync(path.join(packageDir, 'OverlayService.kt'), getNative('/OverlayService.kt'));

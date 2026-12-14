@@ -21,7 +21,7 @@ export interface EngineAnalysis {
   nodes: number;
   nps: number;
   elapsedMs: number;
-  source: 'local' | 'cloud';
+  source: 'stockfish' | 'local' | 'cloud';
   isSearching: boolean;
   lines: EngineLine[];
   gameOver: {

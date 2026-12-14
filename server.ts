@@ -4,7 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import { Chess, validateFen } from 'chess.js';
-import { searchBestMoves } from './src/engine/fastSearch.ts';
+import { analyzeWithStockfish15 } from './src/engine/stockfishServer.ts';
 import { buildZipArchive } from './src/utils/zipBuilder.ts';
 import { buildAndroidOverlayProjectFiles } from './src/utils/androidProjectTemplate.ts';
 
@@ -132,10 +132,25 @@ function inferCastlingRights(placement: string): string {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '8mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'rooksight-api', scanConfigured: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({
+      ok: true,
+      service: 'rooksight-api',
+      engine: 'stockfish-15',
+      scanConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
   });
 
   const scanRateLimit = createRateLimiter(60_000, 60, 'Too many board scans. Wait a minute and try again.');
@@ -194,7 +209,7 @@ async function startServer() {
 
       const ai = new GoogleGenAI({
         apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: { headers: { 'User-Agent': 'rooksight-api' } },
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
 
       const requestConfig = {
@@ -243,8 +258,8 @@ async function startServer() {
         ],
       };
 
-      const primaryModel = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
-      const modelsToTry = [...new Set([primaryModel, 'gemini-3.5-flash-lite'])];
+      const primaryModel = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+      const modelsToTry = [...new Set([primaryModel, 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'])];
       let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
       let lastErr: unknown = null;
 
@@ -348,7 +363,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/best-move', moveRateLimit, (req, res) => {
+  app.post('/api/best-move', moveRateLimit, async (req, res) => {
     try {
       const body = req.body as {
         fen?: unknown;
@@ -367,13 +382,13 @@ async function startServer() {
       const timeBudgetMs =
         typeof body.timeBudgetMs === 'number'
           ? Math.max(150, Math.min(2500, body.timeBudgetMs))
-          : 750;
+          : 650;
       const multiPv =
         typeof body.multiPv === 'number'
           ? Math.max(1, Math.min(3, Math.round(body.multiPv)))
           : 1;
 
-      const result = searchBestMoves(body.fen, { timeBudgetMs, multiPv });
+      const result = await analyzeWithStockfish15(body.fen, { timeBudgetMs, multiPv });
       const top = result.lines[0];
       const evalLabel = top
         ? top.mateIn !== null
@@ -384,8 +399,10 @@ async function startServer() {
         : '0.0';
 
       res.json({
+        engine: result.engine,
         depth: result.depth,
         nodes: result.nodes,
+        nps: result.nps,
         elapsedMs: result.elapsedMs,
         bestMove: top ? { ...top, evalLabel } : null,
         lines: result.lines,

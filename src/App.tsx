@@ -429,7 +429,11 @@ export default function App() {
                           ? `Checkmate · ${analysis.gameOver.winner === 'w' ? 'White' : 'Black'} wins`
                           : `Game drawn · ${analysis.gameOver.reason}`
                         : `${turnColor === 'w' ? 'White' : 'Black'} to move · Depth ${analysis.depth} · ${analysis.nodes.toLocaleString()} nodes${
-                            analysis.source === 'cloud' ? ' · Cloud Stockfish' : ''
+                            analysis.source === 'cloud'
+                              ? ' · Cloud Stockfish'
+                              : analysis.source === 'stockfish'
+                                ? ' · Stockfish 15'
+                                : ''
                           }`}
                     </p>
                   </div>

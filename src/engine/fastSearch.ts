@@ -543,7 +543,7 @@ export function searchBestMoves(
 
   const checkAbort = () => {
     if (aborted) return true;
-    if ((searchNodes & 2047) === 0) {
+    if ((searchNodes & 255) === 0) {
       if (performance.now() > deadline || options.shouldAbort?.()) {
         aborted = true;
         return true;
