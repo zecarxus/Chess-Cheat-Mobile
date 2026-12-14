@@ -1,0 +1,426 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import { GoogleGenAI, Type } from '@google/genai';
+import { Chess, validateFen } from 'chess.js';
+import { searchBestMoves } from './src/engine/fastSearch.ts';
+import { buildZipArchive } from './src/utils/zipBuilder.ts';
+import { buildAndroidOverlayProjectFiles } from './src/utils/androidProjectTemplate.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const ALLOWED_MIME = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+
+const VALID_PIECES = new Set([
+  'P', 'N', 'B', 'R', 'Q', 'K',
+  'p', 'n', 'b', 'r', 'q', 'k',
+  '.',
+]);
+
+function rowsToFenPlacement(
+  visualRows: string[],
+  bottomColor: 'white' | 'black'
+): string {
+  // Normalize 8 rows of 8 chars
+  const grid = visualRows.slice(0, 8).map((row) => {
+    const cleaned = row
+      .replace(/[^PNBRQKpnbrqk.]/g, '.')
+      .padEnd(8, '.')
+      .slice(0, 8);
+    return Array.from(cleaned, (ch) => (VALID_PIECES.has(ch) ? ch : '.'));
+  });
+  while (grid.length < 8) {
+    grid.push(['.', '.', '.', '.', '.', '.', '.', '.']);
+  }
+
+  // If bottom of image is Black, visual top-left is h1, so reverse both rows and cols
+  const standardGrid =
+    bottomColor === 'black'
+      ? grid
+          .slice()
+          .reverse()
+          .map((r) => r.slice().reverse())
+      : grid;
+
+  return standardGrid
+    .map((row) => {
+      let fenRow = '';
+      let emptyCount = 0;
+      for (const cell of row) {
+        if (cell === '.') {
+          emptyCount += 1;
+        } else {
+          if (emptyCount > 0) {
+            fenRow += String(emptyCount);
+            emptyCount = 0;
+          }
+          fenRow += cell;
+        }
+      }
+      if (emptyCount > 0) {
+        fenRow += String(emptyCount);
+      }
+      return fenRow;
+    })
+    .join('/');
+}
+
+function inferCastlingRights(placement: string): string {
+  const ranks = placement.split('/');
+  if (ranks.length !== 8) return '-';
+
+  const expand = (r: string) => {
+    let out = '';
+    for (const c of r) {
+      if (c >= '1' && c <= '8') {
+        out += '.'.repeat(Number(c));
+      } else {
+        out += c;
+      }
+    }
+    return out;
+  };
+
+  const rank8 = expand(ranks[0]);
+  const rank1 = expand(ranks[7]);
+  let rights = '';
+  if (rank1[4] === 'K') {
+    if (rank1[7] === 'R') rights += 'K';
+    if (rank1[0] === 'R') rights += 'Q';
+  }
+  if (rank8[4] === 'k') {
+    if (rank8[7] === 'r') rights += 'k';
+    if (rank8[0] === 'r') rights += 'q';
+  }
+  return rights || '-';
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '15mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.post('/api/scan-board', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'GEMINI_API_KEY is not configured in environment secrets.',
+        });
+        return;
+      }
+
+      const body = req.body as {
+        imageBase64?: unknown;
+        mimeType?: unknown;
+        perspectiveHint?: unknown;
+      };
+
+      if (typeof body?.imageBase64 !== 'string' || body.imageBase64.length < 32) {
+        res.status(400).json({ error: 'Invalid or missing board image data.' });
+        return;
+      }
+
+      const rawBase64 = body.imageBase64.includes(',')
+        ? body.imageBase64.split(',')[1]
+        : body.imageBase64;
+
+      const mimeType =
+        typeof body.mimeType === 'string' && ALLOWED_MIME.has(body.mimeType)
+          ? body.mimeType === 'image/jpg'
+            ? 'image/jpeg'
+            : body.mimeType
+          : 'image/jpeg';
+
+      const perspectiveHint =
+        body.perspectiveHint === 'white' || body.perspectiveHint === 'black'
+          ? body.perspectiveHint
+          : 'auto';
+
+      const prompt = [
+        'Inspect this chessboard image carefully and transcribe every single square on the 8x8 grid.',
+        'Look at the rank numbers (1-8) and file letters (a-h) if visible, or piece colors/positions, to determine whether White or Black is at the bottom of the image.',
+        perspectiveHint === 'auto'
+          ? 'Determine bottomColor automatically ("white" if rank 1 is at the bottom, "black" if rank 8 is at the bottom).'
+          : `The user indicated the bottom of the board is ${perspectiveHint}.`,
+        'Return visualRows as an array of exactly 8 strings ordered from the TOP row of the image down to the BOTTOM row of the image.',
+        'Each string in visualRows MUST have exactly 8 characters representing left-to-right squares in that row:',
+        'Use uppercase for White pieces (P=pawn, N=knight, B=bishop, R=rook, Q=queen, K=king),',
+        'lowercase for Black pieces (p=pawn, n=knight, b=bishop, r=rook, q=queen, k=king),',
+        'and "." (period) for every empty square.',
+        'Double-check every rank and file so no pieces are shifted or missed.',
+        'Also estimate whose turn it is ("w" or "b"; default to "w" if unclear), your confidence (0 to 1), and a short one-line summary.',
+      ].join(' ');
+
+      const requestConfig = {
+        systemInstruction:
+          'You are a precision chess optical board recognition engine. Output strictly valid JSON matching the schema.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            visualRows: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description:
+                '8 strings from top visual row to bottom visual row, each exactly 8 chars from PNBRQKpnbrqk.',
+            },
+            bottomColor: {
+              type: Type.STRING,
+              description: 'Either "white" or "black" depending on which side is at the bottom of the image.',
+            },
+            sideToMove: {
+              type: Type.STRING,
+              description: 'Either "w" or "b".',
+            },
+            confidence: {
+              type: Type.NUMBER,
+              description: 'Confidence score between 0 and 1.',
+            },
+            summary: {
+              type: Type.STRING,
+              description: 'Concise 1-sentence description of the detected position.',
+            },
+          },
+          required: ['visualRows', 'bottomColor', 'sideToMove', 'confidence', 'summary'],
+        },
+      };
+
+      const contents = {
+        parts: [
+          {
+            inlineData: {
+              mimeType,
+              data: rawBase64,
+            },
+          },
+          { text: prompt },
+        ],
+      };
+
+      const modelsToTry = [
+        'gemini-4-hydrogen',
+        'gemini-4-hydrogen',
+        'gemini-3.5-flash-lite',
+      ];
+      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+      let lastErr: unknown = null;
+
+      for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
+        try {
+          response = await ai.models.generateContent({
+            model: modelsToTry[attempt],
+            contents,
+            config: requestConfig,
+          });
+          break;
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransient =
+            msg.includes('503') ||
+            msg.includes('UNAVAILABLE') ||
+            msg.includes('429') ||
+            msg.includes('overloaded');
+          if (!isTransient || attempt === modelsToTry.length - 1) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        }
+      }
+
+      if (!response) {
+        throw lastErr ?? new Error('No response from board scanner.');
+      }
+
+      const rawText = (response.text ?? '{}').trim();
+      const parsed = JSON.parse(rawText) as {
+        visualRows?: string[];
+        bottomColor?: string;
+        sideToMove?: string;
+        confidence?: number;
+        summary?: string;
+      };
+
+      if (!Array.isArray(parsed.visualRows) || parsed.visualRows.length !== 8) {
+        res.status(422).json({
+          error: 'Could not detect a complete 8x8 chessboard in this image. Try cropping closer to the board.',
+        });
+        return;
+      }
+
+      const bottomColor: 'white' | 'black' =
+        parsed.bottomColor === 'black' ? 'black' : 'white';
+      const sideToMove: 'w' | 'b' = parsed.sideToMove === 'b' ? 'b' : 'w';
+      const placement = rowsToFenPlacement(parsed.visualRows, bottomColor);
+      const castling = inferCastlingRights(placement);
+      let fen = `${placement} ${sideToMove} ${castling} - 0 1`;
+
+      let validation = validateFen(fen);
+      let warning: string | null = null;
+
+      // Try testing with Chess constructor to ensure legal movegen works
+      if (!validation.ok) {
+        // Fallback: clear castling rights in case that caused a mismatch
+        const fallbackFen = `${placement} ${sideToMove} - - 0 1`;
+        const fallbackCheck = validateFen(fallbackFen);
+        if (fallbackCheck.ok) {
+          fen = fallbackFen;
+          validation = fallbackCheck;
+        } else {
+          warning = validation.error || 'Position needs minor manual adjustment in the editor.';
+        }
+      } else {
+        try {
+          new Chess(fen);
+        } catch (err) {
+          warning = err instanceof Error ? err.message : 'Check king placement or side to move.';
+        }
+      }
+
+      res.json({
+        fen,
+        orientation: bottomColor,
+        sideToMove,
+        confidence: typeof parsed.confidence === 'number' ? Math.max(0, Math.min(1, parsed.confidence)) : 0.85,
+        summary: typeof parsed.summary === 'string' ? parsed.summary : 'Board scanned successfully.',
+        valid: validation.ok,
+        warning,
+      });
+    } catch (err: unknown) {
+      const rawMessage = err instanceof Error ? err.message : 'Board scan failed.';
+      let friendlyMessage = rawMessage;
+      let status = 500;
+      if (rawMessage.includes('503') || rawMessage.includes('UNAVAILABLE')) {
+        status = 503;
+        friendlyMessage = 'Board vision service is temporarily busy. Please tap Scan again in a moment.';
+      } else if (rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+        status = 429;
+        friendlyMessage = 'Rate limit reached. Wait a few seconds and try scanning again.';
+      } else if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('403')) {
+        status = 403;
+        friendlyMessage = 'Check GEMINI_API_KEY in Settings > Secrets.';
+      }
+      console.error('Scan board error:', rawMessage);
+      res.status(status).json({ error: friendlyMessage });
+    }
+  });
+
+  app.post('/api/best-move', (req, res) => {
+    try {
+      const body = req.body as {
+        fen?: unknown;
+        timeBudgetMs?: unknown;
+        multiPv?: unknown;
+      };
+      if (typeof body?.fen !== 'string' || !body.fen.trim()) {
+        res.status(400).json({ error: 'Missing FEN string.' });
+        return;
+      }
+      const check = validateFen(body.fen);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error || 'Invalid FEN position.' });
+        return;
+      }
+      const timeBudgetMs =
+        typeof body.timeBudgetMs === 'number'
+          ? Math.max(150, Math.min(2500, body.timeBudgetMs))
+          : 750;
+      const multiPv =
+        typeof body.multiPv === 'number'
+          ? Math.max(1, Math.min(3, Math.round(body.multiPv)))
+          : 1;
+
+      const result = searchBestMoves(body.fen, { timeBudgetMs, multiPv });
+      const top = result.lines[0];
+      const evalLabel = top
+        ? top.mateIn !== null
+          ? top.mateIn > 0
+            ? `M${top.mateIn}`
+            : `-M${Math.abs(top.mateIn)}`
+          : `${top.scoreCp > 0 ? '+' : ''}${(top.scoreCp / 100).toFixed(1)}`
+        : '0.0';
+
+      res.json({
+        depth: result.depth,
+        nodes: result.nodes,
+        elapsedMs: result.elapsedMs,
+        bestMove: top ? { ...top, evalLabel } : null,
+        lines: result.lines,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Engine search failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/download-android-project', (req, res) => {
+    try {
+      const requestedOrigin =
+        typeof req.query.origin === 'string' && /^https?:\/\//i.test(req.query.origin)
+          ? req.query.origin
+          : process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+
+      const entries = buildAndroidOverlayProjectFiles(requestedOrigin);
+      const zipBuffer = buildZipArchive(entries);
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="rooksight-android-overlay.zip"'
+      );
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.send(zipBuffer);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to build Android project ZIP.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`RookSight server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

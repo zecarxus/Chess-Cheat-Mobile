@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#0F172A"/>
+  <rect x="36" y="36" width="440" height="440" rx="88" fill="none" stroke="#1E293B" stroke-width="4"/>
+  <!-- Corner Scanner Reticle -->
+  <path d="M108 164V108H164" fill="none" stroke="#10B981" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M348 108H404V164" fill="none" stroke="#10B981" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M108 348V404H164" fill="none" stroke="#10B981" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M348 404H404V348" fill="none" stroke="#10B981" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Stylized Rook Silhouette -->
+  <path d="M188 156H220V182H242V156H270V182H292V156H324V212L302 232V322L328 346V372H184V346L210 322V232L188 212V156Z" fill="#F8FAFC"/>
+  <!-- Best Move Arrow Accent -->
+  <path d="M256 264L322 198" stroke="#10B981" stroke-width="16" stroke-linecap="round"/>
+  <path d="M286 196H324V234" fill="none" stroke="#10B981" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
