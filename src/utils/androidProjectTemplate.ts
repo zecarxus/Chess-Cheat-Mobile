@@ -622,9 +622,11 @@ class OverlayService : Service() {
 
     private fun startVirtualDisplay() {
         val metrics = resources.displayMetrics
-        val width = (metrics.widthPixels / 2).coerceAtLeast(540)
-        val height = (metrics.heightPixels / 2).coerceAtLeast(960)
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        // Preserve the real screen aspect ratio; fixed minimums distort landscape captures.
+        val scale = minOf(1f, 1280f / maxOf(metrics.widthPixels, metrics.heightPixels).toFloat())
+        val width = (metrics.widthPixels * scale).toInt().coerceAtLeast(2)
+        val height = (metrics.heightPixels * scale).toInt().coerceAtLeast(2)
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         virtualDisplay = projection?.createVirtualDisplay(
             "RookSightCapture",
             width,
@@ -640,7 +642,10 @@ class OverlayService : Service() {
     private fun captureAndAnalyze() {
         if (isScanning) return
         val reader = imageReader ?: return
-        val image = reader.acquireLatestImage() ?: return
+        val image = reader.acquireLatestImage() ?: run {
+            statusLabel.text = "Waiting for frame..."
+            return
+        }
         isScanning = true
         statusLabel.text = "Scanning..."
 
@@ -701,7 +706,7 @@ class OverlayService : Service() {
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    statusLabel.text = "Retry"
+                    statusLabel.text = e.message?.take(38) ?: "Retry"
                 }
             } finally {
                 isScanning = false
@@ -714,12 +719,23 @@ class OverlayService : Service() {
             requestMethod = "POST"
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
-            connectTimeout = 8000
-            readTimeout = 15000
+            connectTimeout = 12000
+            readTimeout = 60000
         }
-        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-        val text = conn.inputStream.bufferedReader().readText()
-        return JSONObject(text)
+        try {
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val status = conn.responseCode
+            val responseStream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val responseText = responseStream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val response = JSONObject(responseText)
+            if (status !in 200..299) {
+                val reason = response.optString("error", "HTTP $status")
+                throw IllegalStateException(reason)
+            }
+            return response
+        } finally {
+            conn.disconnect()
+        }
     }
 
     override fun onDestroy() {
