@@ -1,0 +1,11 @@
+{
+  "appId": "com.rooksight.mobile",
+  "appName": "RookSight",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}
