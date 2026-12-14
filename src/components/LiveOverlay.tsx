@@ -355,7 +355,7 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
 
-      const res = await fetch('/api/scan-board', {
+      const res = await fetch(apiEndpoint('/api/scan-board'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
