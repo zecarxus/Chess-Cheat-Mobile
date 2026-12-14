@@ -11,14 +11,32 @@ import { buildAndroidOverlayProjectFiles } from './src/utils/androidProjectTempl
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+function createRateLimiter(windowMs: number, maxRequests: number, message: string) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  let checks = 0;
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    let bucket = buckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + windowMs };
+      buckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    checks += 1;
+    if (checks % 500 === 0) {
+      for (const [client, value] of buckets) {
+        if (value.resetAt <= now) buckets.delete(client);
+      }
+    }
+    if (bucket.count > maxRequests) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
+      res.status(429).json({ error: message });
+      return;
+    }
+    next();
+  };
+}
 
 const ALLOWED_MIME = new Set([
   'image/jpeg',
@@ -113,13 +131,17 @@ function inferCastlingRights(placement: string): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '8mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, service: 'rooksight-api', scanConfigured: Boolean(process.env.GEMINI_API_KEY) });
   });
 
-  app.post('/api/scan-board', async (req, res) => {
+  const scanRateLimit = createRateLimiter(60_000, 60, 'Too many board scans. Wait a minute and try again.');
+  const moveRateLimit = createRateLimiter(60_000, 120, 'Too many analysis requests. Wait a moment and try again.');
+
+  app.post('/api/scan-board', scanRateLimit, async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
         res.status(500).json({
@@ -170,6 +192,11 @@ async function startServer() {
         'Also estimate whose turn it is ("w" or "b"; default to "w" if unclear), your confidence (0 to 1), and a short one-line summary.',
       ].join(' ');
 
+      const ai = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: { headers: { 'User-Agent': 'rooksight-api' } },
+      });
+
       const requestConfig = {
         systemInstruction:
           'You are a precision chess optical board recognition engine. Output strictly valid JSON matching the schema.',
@@ -216,11 +243,8 @@ async function startServer() {
         ],
       };
 
-      const modelsToTry = [
-        'gemini-4-hydrogen',
-        'gemini-4-hydrogen',
-        'gemini-3.5-flash-lite',
-      ];
+      const primaryModel = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
+      const modelsToTry = [...new Set([primaryModel, 'gemini-3.5-flash-lite'])];
       let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
       let lastErr: unknown = null;
 
@@ -324,7 +348,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/best-move', (req, res) => {
+  app.post('/api/best-move', moveRateLimit, (req, res) => {
     try {
       const body = req.body as {
         fen?: unknown;
@@ -393,6 +417,19 @@ async function startServer() {
       const message = err instanceof Error ? err.message : 'Failed to build Android project ZIP.';
       res.status(500).json({ error: message });
     }
+  });
+
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Request body must contain valid JSON.' });
+      return;
+    }
+    console.error('Unhandled API error:', err);
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    res.status(500).json({ error: 'Unexpected server error.' });
   });
 
   if (!isProduction) {
