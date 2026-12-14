@@ -119,20 +119,20 @@ class ScreenWatchPlugin : Plugin() {
 
 fs.writeFileSync(path.join(packageDir, 'ScreenWatchPlugin.kt'), plugin);
 
-const mainActivity = `package com.rooksight.mobile;
+const mainActivity = \`package com.rooksight.mobile
 
-import android.os.Bundle;
-import com.getcapacitor.BridgeActivity;
+import android.os.Bundle
+import com.getcapacitor.BridgeActivity
 
-public class MainActivity extends BridgeActivity {
-    @Override
-    public void onCreate(Bundle savedInstanceState) {
-        registerPlugin(ScreenWatchPlugin.class);
-        super.onCreate(savedInstanceState);
+class MainActivity : BridgeActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        registerPlugin(ScreenWatchPlugin::class.java)
+        super.onCreate(savedInstanceState)
     }
 }
-`;
-fs.writeFileSync(path.join(packageDir, 'MainActivity.java'), mainActivity);
+\`;
+fs.rmSync(path.join(packageDir, 'MainActivity.java'), { force: true });
+fs.writeFileSync(path.join(packageDir, 'MainActivity.kt'), mainActivity);
 
 const manifestPath = path.join(androidRoot, 'app/src/main/AndroidManifest.xml');
 let manifest = fs.readFileSync(manifestPath, 'utf8');
