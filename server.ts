@@ -2,9 +2,9 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, MediaResolution, ThinkingLevel, Type } from '@google/genai';
 import { Chess, validateFen } from 'chess.js';
-import { analyzeWithStockfish15 } from './src/engine/stockfishServer.ts';
+import { analyzeWithStockfish15, warmUpStockfish15 } from './src/engine/stockfishServer.ts';
 import { buildZipArchive } from './src/utils/zipBuilder.ts';
 import { buildAndroidOverlayProjectFiles } from './src/utils/androidProjectTemplate.ts';
 
@@ -129,8 +129,23 @@ function inferCastlingRights(placement: string): string {
   return rights || '-';
 }
 
+function extractJsonObject(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    return cleaned.slice(start, end + 1);
+  }
+  return cleaned || '{}';
+}
+
 async function startServer() {
   const app = express();
+  warmUpStockfish15();
   app.set('trust proxy', 1);
   app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -169,6 +184,9 @@ async function startServer() {
         imageBase64?: unknown;
         mimeType?: unknown;
         perspectiveHint?: unknown;
+        includeBestMove?: unknown;
+        timeBudgetMs?: unknown;
+        multiPv?: unknown;
       };
 
       if (typeof body?.imageBase64 !== 'string' || body.imageBase64.length < 32) {
@@ -192,19 +210,22 @@ async function startServer() {
           ? body.perspectiveHint
           : 'auto';
 
+      const includeBestMove = body.includeBestMove === true;
+      const moveBudgetMs =
+        typeof body.timeBudgetMs === 'number'
+          ? Math.max(120, Math.min(1200, body.timeBudgetMs))
+          : 300;
+      const moveMultiPv =
+        typeof body.multiPv === 'number'
+          ? Math.max(1, Math.min(3, Math.round(body.multiPv)))
+          : 2;
+
       const prompt = [
-        'Inspect this chessboard image carefully and transcribe every single square on the 8x8 grid.',
-        'Look at the rank numbers (1-8) and file letters (a-h) if visible, or piece colors/positions, to determine whether White or Black is at the bottom of the image.',
+        'Transcribe the 8x8 chessboard into visualRows (8 strings top-to-bottom, 8 chars left-to-right: PNBRQK for White, pnbrqk for Black, . for empty).',
         perspectiveHint === 'auto'
-          ? 'Determine bottomColor automatically ("white" if rank 1 is at the bottom, "black" if rank 8 is at the bottom).'
-          : `The user indicated the bottom of the board is ${perspectiveHint}.`,
-        'Return visualRows as an array of exactly 8 strings ordered from the TOP row of the image down to the BOTTOM row of the image.',
-        'Each string in visualRows MUST have exactly 8 characters representing left-to-right squares in that row:',
-        'Use uppercase for White pieces (P=pawn, N=knight, B=bishop, R=rook, Q=queen, K=king),',
-        'lowercase for Black pieces (p=pawn, n=knight, b=bishop, r=rook, q=queen, k=king),',
-        'and "." (period) for every empty square.',
-        'Double-check every rank and file so no pieces are shifted or missed.',
-        'Also estimate whose turn it is ("w" or "b"; default to "w" if unclear), your confidence (0 to 1), and a short one-line summary.',
+          ? 'Set bottomColor to "white" if rank 1 is at bottom, or "black" if rank 8 is at bottom.'
+          : `Bottom edge is ${perspectiveHint}.`,
+        'Estimate sideToMove ("w" or "b"), confidence (0-1), and a brief 5-word summary.',
       ].join(' ');
 
       const ai = new GoogleGenAI({
@@ -212,10 +233,11 @@ async function startServer() {
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
 
-      const requestConfig = {
+      const baseConfig = {
         systemInstruction:
-          'You are a precision chess optical board recognition engine. Output strictly valid JSON matching the schema.',
+          'Chessboard OCR engine. Return strictly valid JSON matching the schema.',
         responseMimeType: 'application/json',
+        mediaResolution: MediaResolution.MEDIA_RESOLUTION_MEDIUM,
         responseSchema: {
           type: Type.OBJECT,
           properties: {
@@ -223,23 +245,23 @@ async function startServer() {
               type: Type.ARRAY,
               items: { type: Type.STRING },
               description:
-                '8 strings from top visual row to bottom visual row, each exactly 8 chars from PNBRQKpnbrqk.',
+                '8 strings top-to-bottom, 8 chars each from PNBRQKpnbrqk.',
             },
             bottomColor: {
               type: Type.STRING,
-              description: 'Either "white" or "black" depending on which side is at the bottom of the image.',
+              description: '"white" or "black".',
             },
             sideToMove: {
               type: Type.STRING,
-              description: 'Either "w" or "b".',
+              description: '"w" or "b".',
             },
             confidence: {
               type: Type.NUMBER,
-              description: 'Confidence score between 0 and 1.',
+              description: 'Confidence 0-1.',
             },
             summary: {
               type: Type.STRING,
-              description: 'Concise 1-sentence description of the detected position.',
+              description: 'Brief 5-word summary.',
             },
           },
           required: ['visualRows', 'bottomColor', 'sideToMove', 'confidence', 'summary'],
@@ -259,16 +281,26 @@ async function startServer() {
       };
 
       const primaryModel = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
-      const modelsToTry = [...new Set([primaryModel, 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'])];
+      const modelsToTry = [
+        primaryModel,
+        primaryModel,
+        ...(primaryModel === 'gemini-4-hydrogen' ? [] : ['gemini-4-hydrogen']),
+        'gemini-3.5-flash-lite',
+      ];
       let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
       let lastErr: unknown = null;
 
       for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
+        const model = modelsToTry[attempt];
+        const thinkingConfig =
+          model === 'gemini-3.5-flash-lite'
+            ? { thinkingLevel: ThinkingLevel.MINIMAL }
+            : { thinkingLevel: ThinkingLevel.LOW };
         try {
           response = await ai.models.generateContent({
-            model: modelsToTry[attempt],
+            model,
             contents,
-            config: requestConfig,
+            config: { ...baseConfig, thinkingConfig },
           });
           break;
         } catch (err) {
@@ -282,7 +314,7 @@ async function startServer() {
           if (!isTransient || attempt === modelsToTry.length - 1) {
             throw err;
           }
-          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
         }
       }
 
@@ -290,7 +322,7 @@ async function startServer() {
         throw lastErr ?? new Error('No response from board scanner.');
       }
 
-      const rawText = (response.text ?? '{}').trim();
+      const rawText = extractJsonObject(response.text ?? '{}');
       const parsed = JSON.parse(rawText) as {
         visualRows?: string[];
         bottomColor?: string;
@@ -335,6 +367,35 @@ async function startServer() {
         }
       }
 
+      let solvePayload: Record<string, unknown> = {};
+      if (includeBestMove && validation.ok) {
+        try {
+          const sfResult = await analyzeWithStockfish15(fen, {
+            timeBudgetMs: moveBudgetMs,
+            multiPv: moveMultiPv,
+          });
+          const top = sfResult.lines[0];
+          const evalLabel = top
+            ? top.mateIn !== null
+              ? top.mateIn > 0
+                ? `M${top.mateIn}`
+                : `-M${Math.abs(top.mateIn)}`
+              : `${top.scoreCp > 0 ? '+' : ''}${(top.scoreCp / 100).toFixed(1)}`
+            : '0.0';
+          solvePayload = {
+            engine: sfResult.engine,
+            depth: sfResult.depth,
+            nodes: sfResult.nodes,
+            nps: sfResult.nps,
+            elapsedMs: sfResult.elapsedMs,
+            bestMove: top ? { ...top, evalLabel } : null,
+            lines: sfResult.lines,
+          };
+        } catch {
+          // Non-fatal: client can still run local engine if solve failed
+        }
+      }
+
       res.json({
         fen,
         orientation: bottomColor,
@@ -343,6 +404,7 @@ async function startServer() {
         summary: typeof parsed.summary === 'string' ? parsed.summary : 'Board scanned successfully.',
         valid: validation.ok,
         warning,
+        ...solvePayload,
       });
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : 'Board scan failed.';

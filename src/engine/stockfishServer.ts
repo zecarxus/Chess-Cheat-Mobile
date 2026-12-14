@@ -8,11 +8,14 @@ import {
 } from './uciParser.ts';
 import { searchBestMoves, type SearchProgress } from './fastSearch.ts';
 
+export type StockfishResult = SearchProgress & { engine: 'stockfish15' | 'fallback' };
+
 interface SearchJob {
   fen: string;
   timeBudgetMs: number;
   multiPv: number;
-  resolve: (result: SearchProgress & { engine: 'stockfish15' | 'fallback' }) => void;
+  cacheKey: string;
+  resolve: (result: StockfishResult) => void;
 }
 
 class Stockfish15Pool {
@@ -20,6 +23,7 @@ class Stockfish15Pool {
   private isReady = false;
   private initPromise: Promise<void> | null = null;
   private queue: SearchJob[] = [];
+  private cache = new Map<string, StockfishResult>();
   private activeJob: {
     job: SearchJob;
     sideToMove: 'w' | 'b';
@@ -30,6 +34,12 @@ class Stockfish15Pool {
     maxNps: number;
     timer: NodeJS.Timeout;
   } | null = null;
+
+  public warmUp(): void {
+    this.ensureStarted().catch(() => {
+      // Non-fatal: fallback will handle if Stockfish cannot boot
+    });
+  }
 
   private ensureStarted(): Promise<void> {
     if (this.proc && this.isReady) {
@@ -91,7 +101,7 @@ class Stockfish15Pool {
           clearTimeout(timer);
           this.activeJob = null;
           const fallback = searchBestMoves(job.fen, {
-            timeBudgetMs: Math.min(400, job.timeBudgetMs),
+            timeBudgetMs: Math.min(250, job.timeBudgetMs),
             multiPv: job.multiPv,
           });
           job.resolve({ ...fallback, engine: 'fallback' });
@@ -147,6 +157,14 @@ class Stockfish15Pool {
     }
   }
 
+  private setCache(key: string, value: StockfishResult) {
+    if (this.cache.size >= 256) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey) this.cache.delete(oldestKey);
+    }
+    this.cache.set(key, value);
+  }
+
   private finishActiveJob() {
     const active = this.activeJob;
     if (!active) return;
@@ -162,12 +180,12 @@ class Stockfish15Pool {
 
     if (lines.length === 0) {
       const fallback = searchBestMoves(active.job.fen, {
-        timeBudgetMs: Math.min(400, active.job.timeBudgetMs),
+        timeBudgetMs: Math.min(250, active.job.timeBudgetMs),
         multiPv: active.job.multiPv,
       });
       active.job.resolve({ ...fallback, engine: 'fallback' });
     } else {
-      active.job.resolve({
+      const result: StockfishResult = {
         depth: active.maxDepth || 1,
         nodes: active.maxNodes || 1,
         nps:
@@ -176,7 +194,9 @@ class Stockfish15Pool {
         elapsedMs,
         lines,
         engine: 'stockfish15',
-      });
+      };
+      this.setCache(active.job.cacheKey, result);
+      active.job.resolve(result);
     }
 
     this.pumpQueue();
@@ -186,11 +206,18 @@ class Stockfish15Pool {
     if (this.activeJob || this.queue.length === 0) return;
     const job = this.queue.shift()!;
 
+    const cached = this.cache.get(job.cacheKey);
+    if (cached) {
+      job.resolve({ ...cached, elapsedMs: 1 });
+      this.pumpQueue();
+      return;
+    }
+
     try {
       await this.ensureStarted();
     } catch {
       const fallback = searchBestMoves(job.fen, {
-        timeBudgetMs: Math.min(400, job.timeBudgetMs),
+        timeBudgetMs: Math.min(250, job.timeBudgetMs),
         multiPv: job.multiPv,
       });
       job.resolve({ ...fallback, engine: 'fallback' });
@@ -200,7 +227,7 @@ class Stockfish15Pool {
 
     if (!this.proc) {
       const fallback = searchBestMoves(job.fen, {
-        timeBudgetMs: Math.min(400, job.timeBudgetMs),
+        timeBudgetMs: Math.min(250, job.timeBudgetMs),
         multiPv: job.multiPv,
       });
       job.resolve({ ...fallback, engine: 'fallback' });
@@ -209,7 +236,7 @@ class Stockfish15Pool {
     }
 
     const sideToMove: 'w' | 'b' = job.fen.split(' ')[1] === 'b' ? 'b' : 'w';
-    const maxBudget = Math.max(120, Math.min(2500, job.timeBudgetMs));
+    const maxBudget = Math.max(100, Math.min(2000, job.timeBudgetMs));
 
     const timer = setTimeout(() => {
       if (this.activeJob?.job === job) {
@@ -222,9 +249,9 @@ class Stockfish15Pool {
           if (this.activeJob?.job === job) {
             this.finishActiveJob();
           }
-        }, 400);
+        }, 350);
       }
-    }, maxBudget + 1200);
+    }, maxBudget + 900);
 
     this.activeJob = {
       job,
@@ -239,35 +266,45 @@ class Stockfish15Pool {
 
     this.proc.stdin.write(`setoption name MultiPV value ${job.multiPv}\n`);
     this.proc.stdin.write(`position fen ${job.fen}\n`);
-    this.proc.stdin.write(`go movetime ${maxBudget} depth 16\n`);
+    this.proc.stdin.write(`go movetime ${maxBudget}\n`);
   }
 
   public analyze(
     fen: string,
     opts: { timeBudgetMs?: number; multiPv?: number } = {}
-  ): Promise<SearchProgress & { engine: 'stockfish15' | 'fallback' }> {
-    const timeBudgetMs = opts.timeBudgetMs ?? 600;
-    const multiPv = Math.max(1, Math.min(3, opts.multiPv ?? 1));
+  ): Promise<StockfishResult> {
+    const timeBudgetMs = Math.max(100, Math.min(2000, opts.timeBudgetMs ?? 350));
+    const multiPv = Math.max(1, Math.min(3, Math.round(opts.multiPv ?? 1)));
+    const bucket = Math.round(timeBudgetMs / 100) * 100;
+    const cacheKey = `${fen}|${multiPv}|${bucket}`;
+
+    const cached = this.cache.get(cacheKey);
+    if (cached) {
+      return Promise.resolve({ ...cached, elapsedMs: 1 });
+    }
 
     return new Promise((resolve) => {
-      // Drop stale queued jobs if flooded
-      if (this.queue.length > 6) {
+      if (this.queue.length > 4) {
         const dropped = this.queue.shift();
         if (dropped) {
           const fallback = searchBestMoves(dropped.fen, {
-            timeBudgetMs: 220,
+            timeBudgetMs: 180,
             multiPv: dropped.multiPv,
           });
           dropped.resolve({ ...fallback, engine: 'fallback' });
         }
       }
-      this.queue.push({ fen, timeBudgetMs, multiPv, resolve });
+      this.queue.push({ fen, timeBudgetMs, multiPv, cacheKey, resolve });
       this.pumpQueue();
     });
   }
 }
 
 const pool = new Stockfish15Pool();
+
+export function warmUpStockfish15(): void {
+  pool.warmUp();
+}
 
 export function analyzeWithStockfish15(
   fen: string,

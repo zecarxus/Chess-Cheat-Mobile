@@ -46,7 +46,7 @@ interface BoardScannerProps {
 
 async function compressImageToBase64(
   source: Blob | HTMLVideoElement,
-  maxDim = 960
+  maxDim = 768
 ): Promise<{ dataUrl: string; mimeType: string }> {
   const canvas = document.createElement('canvas');
   let width = 0;
@@ -63,7 +63,7 @@ async function compressImageToBase64(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas not supported');
     ctx.drawImage(source, 0, 0, targetW, targetH);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
     return { dataUrl, mimeType: 'image/jpeg' };
   }
 
@@ -85,7 +85,7 @@ async function compressImageToBase64(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas not supported');
     ctx.drawImage(img, 0, 0, targetW, targetH);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
     return { dataUrl, mimeType: 'image/jpeg' };
   } finally {
     URL.revokeObjectURL(bitmapUrl);
@@ -133,6 +133,9 @@ export const BoardScanner: React.FC<BoardScannerProps> = ({ onScanComplete }) =>
           imageBase64: dataUrl,
           mimeType,
           perspectiveHint,
+          includeBestMove: true,
+          timeBudgetMs: 300,
+          multiPv: 3,
         }),
       });
       const data = await readScanResponse(res);

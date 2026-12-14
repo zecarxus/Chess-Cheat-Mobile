@@ -481,14 +481,15 @@ class OverlayService : Service() {
     private var serverUrl: String = "${cleanOrigin}"
     private var perspective: String = "auto"
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var isScanning = false
-    private var autoEnabled = false
+    @Volatile private var isScanning = false
+    @Volatile private var autoEnabled = false
+    private var lastFrameSig: IntArray? = null
 
     private val autoRunnable = object : Runnable {
         override fun run() {
             if (autoEnabled) {
-                captureAndAnalyze()
-                mainHandler.postDelayed(this, 2600L)
+                captureAndAnalyze(skipIfUnchanged = true)
+                mainHandler.postDelayed(this, 650L)
             }
         }
     }
@@ -622,8 +623,10 @@ class OverlayService : Service() {
 
     private fun startVirtualDisplay() {
         val metrics = resources.displayMetrics
-        // Preserve the real screen aspect ratio; fixed minimums distort landscape captures.
-        val scale = minOf(1f, 1280f / maxOf(metrics.widthPixels, metrics.heightPixels).toFloat())
+        // Keep shortest side crisp (~720px) and cap longest side to speed up upload & Vision latency.
+        val minDim = minOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1)
+        val maxDim = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1)
+        val scale = minOf(1f, 720f / minDim.toFloat(), 1600f / maxDim.toFloat())
         val width = (metrics.widthPixels * scale).toInt().coerceAtLeast(2)
         val height = (metrics.heightPixels * scale).toInt().coerceAtLeast(2)
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
@@ -639,15 +642,44 @@ class OverlayService : Service() {
         )
     }
 
-    private fun captureAndAnalyze() {
+    private fun computeFrameSignature(bitmap: Bitmap): IntArray {
+        val grid = 16
+        val sig = IntArray(grid * grid)
+        val startX = (bitmap.width * 0.125f).toInt()
+        val endX = (bitmap.width * 0.875f).toInt().coerceAtLeast(startX + 1)
+        val startY = (bitmap.height * 0.125f).toInt()
+        val endY = (bitmap.height * 0.875f).toInt().coerceAtLeast(startY + 1)
+        val stepX = maxOf(1, (endX - startX) / grid)
+        val stepY = maxOf(1, (endY - startY) / grid)
+        var idx = 0
+        for (gy in 0 until grid) {
+            val py = (startY + gy * stepY).coerceIn(0, bitmap.height - 1)
+            for (gx in 0 until grid) {
+                val px = (startX + gx * stepX).coerceIn(0, bitmap.width - 1)
+                val c = bitmap.getPixel(px, py)
+                val luma = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+                sig[idx++] = luma
+            }
+        }
+        return sig
+    }
+
+    private fun signatureDiff(a: IntArray, b: IntArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 999f
+        var total = 0
+        for (i in a.indices) {
+            total += kotlin.math.abs(a[i] - b[i])
+        }
+        return total.toFloat() / a.size.toFloat()
+    }
+
+    private fun captureAndAnalyze(skipIfUnchanged: Boolean = false) {
         if (isScanning) return
         val reader = imageReader ?: return
         val image = reader.acquireLatestImage() ?: run {
-            statusLabel.text = "Waiting for frame..."
+            if (!skipIfUnchanged) statusLabel.text = "Waiting for frame..."
             return
         }
-        isScanning = true
-        statusLabel.text = "Scanning..."
 
         val imgWidth = image.width
         val imgHeight = image.height
@@ -672,10 +704,20 @@ class OverlayService : Service() {
             rawBitmap
         }
 
+        val frameSig = computeFrameSignature(bitmap)
+        val prevSig = lastFrameSig
+        if (skipIfUnchanged && prevSig != null && signatureDiff(frameSig, prevSig) < 4.5f) {
+            bitmap.recycle()
+            return
+        }
+
+        isScanning = true
+        statusLabel.text = "Scanning..."
+
         thread {
             try {
                 val out = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out)
                 bitmap.recycle()
                 val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
 
@@ -683,22 +725,30 @@ class OverlayService : Service() {
                     put("imageBase64", b64)
                     put("mimeType", "image/jpeg")
                     put("perspectiveHint", perspective)
+                    put("includeBestMove", true)
+                    put("timeBudgetMs", 280)
+                    put("multiPv", 1)
                 }
                 val scanRes = postJson("$serverUrl/api/scan-board", scanReq)
                 val fen = scanRes.getString("fen")
                 val orientation = scanRes.optString("orientation", "white")
 
-                val moveReq = JSONObject().apply {
-                    put("fen", fen)
-                    put("timeBudgetMs", 700)
-                    put("multiPv", 1)
+                var best = scanRes.optJSONObject("bestMove")
+                if (best == null) {
+                    val moveReq = JSONObject().apply {
+                        put("fen", fen)
+                        put("timeBudgetMs", 300)
+                        put("multiPv", 1)
+                    }
+                    val moveRes = postJson("$serverUrl/api/best-move", moveReq)
+                    best = moveRes.getJSONObject("bestMove")
                 }
-                val moveRes = postJson("$serverUrl/api/best-move", moveReq)
-                val best = moveRes.getJSONObject("bestMove")
+
                 val san = best.getString("san")
                 val evalLabel = best.getString("evalLabel")
                 val from = best.getString("from")
                 val to = best.getString("to")
+                lastFrameSig = frameSig
 
                 mainHandler.post {
                     statusLabel.text = "$san ($evalLabel)"

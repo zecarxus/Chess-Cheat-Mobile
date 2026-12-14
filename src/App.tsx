@@ -32,7 +32,7 @@ import { BoardEditorPanel } from './components/BoardEditorPanel';
 import { SavedPositionsPanel } from './components/SavedPositionsPanel';
 import { MobileAppModal } from './components/MobileAppModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { useChessEngine } from './engine/useChessEngine';
+import { useChessEngine, type SeededEngineAnalysis } from './engine/useChessEngine';
 import type {
   BoardOrientation,
   EngineSpeed,
@@ -72,12 +72,13 @@ export default function App() {
   // Touch Editor state
   const [selectedBrush, setSelectedBrush] = useState<string | null>('Q');
 
-  // Scan feedback banner
+  // Scan feedback banner + immediate seeded engine result from /api/scan-board
   const [scanNote, setScanNote] = useState<{
     summary: string;
     confidence: number;
     warning: string | null;
   } | null>(null);
+  const [scanSeed, setScanSeed] = useState<SeededEngineAnalysis | null>(null);
   const [copiedFen, setCopiedFen] = useState(false);
   const [showMobileModal, setShowMobileModal] = useState(false);
 
@@ -115,6 +116,7 @@ export default function App() {
     speed: engineSpeed,
     multiPv,
     enabled: !isEditMode && isFenValid,
+    seededAnalysis: scanSeed,
   });
 
   const turnColor: PieceColor = fen.split(' ')[1] === 'b' ? 'b' : 'w';
@@ -122,6 +124,7 @@ export default function App() {
 
   const pushPosition = useCallback(
     (nextFen: string, movePair: { from: string; to: string } | null) => {
+      setScanSeed(null);
       setHistory((prev) => [...prev.slice(-40), { fen, lastMove }]);
       setFen(nextFen);
       setLastMove(movePair);
@@ -149,6 +152,7 @@ export default function App() {
   const handleUndo = () => {
     if (history.length === 0) return;
     const prev = history[history.length - 1];
+    setScanSeed(null);
     setHistory((h) => h.slice(0, -1));
     setFen(prev.fen);
     setLastMove(prev.lastMove);
@@ -164,13 +168,30 @@ export default function App() {
       matrix[r][c] = null;
     }
     const nextFen = boardMatrixToFen(matrix, turnColor, '-');
+    setScanSeed(null);
     setFen(nextFen);
     setLastMove(null);
     setScanNote(null);
   };
 
+  const buildSeedFromScan = (result: ScanBoardResponse): SeededEngineAnalysis | null => {
+    if (!result.valid || !Array.isArray(result.lines) || result.lines.length === 0) {
+      return null;
+    }
+    return {
+      fen: result.fen,
+      lines: result.lines,
+      depth: result.depth,
+      nodes: result.nodes,
+      nps: result.nps,
+      elapsedMs: result.elapsedMs,
+      source: 'stockfish',
+    };
+  };
+
   const handleScanComplete = (result: ScanBoardResponse) => {
     playMoveSound('scan', muted);
+    setScanSeed(buildSeedFromScan(result));
     setHistory([]);
     setLastMove(null);
     setFen(result.fen);
@@ -186,6 +207,7 @@ export default function App() {
   const handleLiveDetectedPosition = useCallback(
     (result: ScanBoardResponse) => {
       playMoveSound('scan', muted);
+      setScanSeed(buildSeedFromScan(result));
       setHistory([]);
       setLastMove(null);
       setFen(result.fen);
@@ -225,6 +247,7 @@ export default function App() {
   };
 
   const handleLoadSaved = (nextFen: string, nextOrientation: BoardOrientation) => {
+    setScanSeed(null);
     setHistory([]);
     setLastMove(null);
     setScanNote(null);
@@ -440,7 +463,10 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => setFen(toggleFenTurn(fen, turnColor === 'w' ? 'b' : 'w'))}
+                    onClick={() => {
+                      setScanSeed(null);
+                      setFen(toggleFenTurn(fen, turnColor === 'w' ? 'b' : 'w'));
+                    }}
                     className="min-h-[40px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <span
@@ -624,6 +650,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      setScanSeed(null);
                       setHistory([]);
                       setLastMove(null);
                       setScanNote(null);
@@ -659,19 +686,25 @@ export default function App() {
                 orientation={orientation}
                 selectedBrush={selectedBrush}
                 onSelectBrush={setSelectedBrush}
-                onSetSideToMove={(color) => setFen(toggleFenTurn(fen, color))}
+                onSetSideToMove={(color) => {
+                  setScanSeed(null);
+                  setFen(toggleFenTurn(fen, color));
+                }}
                 onFlipBoard={() => setOrientation((o) => (o === 'white' ? 'black' : 'white'))}
                 onResetStart={() => {
+                  setScanSeed(null);
                   setFen(INITIAL_FEN);
                   setLastMove(null);
                   setScanNote(null);
                 }}
                 onClearBoard={() => {
+                  setScanSeed(null);
                   setFen('8/8/8/8/8/8/8/8 w - - 0 1');
                   setLastMove(null);
                   setScanNote(null);
                 }}
                 onApplyFen={(newFen) => {
+                  setScanSeed(null);
                   setFen(newFen);
                   setLastMove(null);
                   setScanNote(null);

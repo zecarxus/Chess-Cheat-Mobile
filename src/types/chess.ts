@@ -39,6 +39,13 @@ export interface ScanBoardResponse {
   summary: string;
   valid: boolean;
   warning: string | null;
+  bestMove?: (EngineLine & { evalLabel: string }) | null;
+  lines?: EngineLine[];
+  depth?: number;
+  nodes?: number;
+  nps?: number;
+  elapsedMs?: number;
+  engine?: string;
 }
 
 export interface SavedPosition {

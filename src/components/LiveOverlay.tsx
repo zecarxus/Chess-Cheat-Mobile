@@ -187,14 +187,14 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       sh = side;
     }
 
-    const scale = Math.min(1, 1080 / Math.max(sw, sh));
+    const scale = Math.min(1, 640 / Math.max(sw, sh));
     canvas.width = Math.max(1, Math.round(sw * scale));
     canvas.height = Math.max(1, Math.round(sh * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
 
     if (!sampleCanvasRef.current) {
       sampleCanvasRef.current = document.createElement('canvas');
@@ -217,6 +217,9 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
           imageBase64: dataUrl,
           mimeType: 'image/jpeg',
           perspectiveHint,
+          includeBestMove: true,
+          timeBudgetMs: 280,
+          multiPv: 2,
         }),
       });
       const data = await readOverlayScanResponse(res);
@@ -365,13 +368,13 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       URL.revokeObjectURL(blobUrl);
 
       const canvas = document.createElement('canvas');
-      const scale = Math.min(1, 1080 / Math.max(img.naturalWidth, img.naturalHeight));
+      const scale = Math.min(1, 768 / Math.max(img.naturalWidth, img.naturalHeight));
       canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
       canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas unavailable');
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
 
       const res = await fetch(apiEndpoint('/api/scan-board'), {
         method: 'POST',
@@ -380,6 +383,9 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
           imageBase64: dataUrl,
           mimeType: 'image/jpeg',
           perspectiveHint,
+          includeBestMove: true,
+          timeBudgetMs: 280,
+          multiPv: 2,
         }),
       });
       const data = await readOverlayScanResponse(res);
@@ -421,8 +427,8 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       if (!current) return;
 
       if (!lastScannedSampleRef.current) {
-        // Trigger initial scan once stream warms up (~800ms)
-        if (Date.now() - lastScanTimeRef.current > 900) {
+        // Trigger initial scan once stream warms up (~450ms)
+        if (Date.now() - lastScanTimeRef.current > 450) {
           captureAndScanFrame();
         }
         prevSampleRef.current = current;
@@ -434,9 +440,9 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       const changeFromLastScan = meanAbsDiff(current, lastScannedSampleRef.current);
       prevSampleRef.current = current;
 
-      if (changeFromLastScan > 7.5) {
-        if (motionBetweenFrames < 2.2) {
-          if (Date.now() - lastScanTimeRef.current > 2200) {
+      if (changeFromLastScan > 6.5) {
+        if (motionBetweenFrames < 3.5) {
+          if (Date.now() - lastScanTimeRef.current > 900) {
             captureAndScanFrame();
           }
         } else {
@@ -445,7 +451,7 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       } else {
         setWatchStatus('Watching · Position unchanged');
       }
-    }, 550);
+    }, 350);
 
     return () => window.clearInterval(interval);
   }, [isStreaming, autoWatch, cropSquare, captureAndScanFrame]);
