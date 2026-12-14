@@ -140,13 +140,13 @@ const permissions = [
 for (const permission of permissions) {
   const name = permission.match(/android:name="([^"]+)"/)?.[1];
   if (name && !manifest.includes(name)) {
-    manifest = manifest.replace('<application', permission + '\\n    <application');
+    manifest = manifest.replace('<application', permission + '\n    <application');
   }
 }
 if (!manifest.includes('android:name=".OverlayService"')) {
   manifest = manifest.replace(
     '</application>',
-    '        <service android:name=".OverlayService" android:enabled="true" android:exported="false" android:foregroundServiceType="mediaProjection" />\\n    </application>'
+    '        <service android:name=".OverlayService" android:enabled="true" android:exported="false" android:foregroundServiceType="mediaProjection" />\n    </application>'
   );
 }
 fs.writeFileSync(manifestPath, manifest);
