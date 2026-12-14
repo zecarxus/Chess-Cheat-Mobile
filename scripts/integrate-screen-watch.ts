@@ -57,7 +57,7 @@ class ScreenWatchPlugin : Plugin() {
         if (!Settings.canDrawOverlays(context)) {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:${context.packageName}")
+                Uri.parse("package:\${context.packageName}")
             )
             startActivityForResult(call, intent, "overlayPermissionResult")
             return
@@ -101,7 +101,7 @@ class ScreenWatchPlugin : Plugin() {
             }
             call.resolve(JSObject().put("started", true))
         } catch (error: Exception) {
-            call.reject("Could not start screen watch: ${error.message}", error)
+            call.reject("Could not start screen watch: \${error.message}", error)
         }
     }
 
