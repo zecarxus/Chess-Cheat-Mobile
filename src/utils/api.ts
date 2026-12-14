@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 
 const API_BASE_STORAGE_KEY = 'rooksight_api_base_url_v1';
+const BUILT_IN_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 
 export function getApiBaseUrl(): string {
   try {
@@ -9,6 +10,7 @@ export function getApiBaseUrl(): string {
   } catch {
     // Storage may be unavailable in private browsing contexts.
   }
+  if (BUILT_IN_API_BASE_URL) return BUILT_IN_API_BASE_URL;
   return Capacitor.isNativePlatform() ? '' : window.location.origin;
 }
 
