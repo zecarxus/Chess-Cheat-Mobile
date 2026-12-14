@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   Camera,
   Check,
@@ -16,6 +17,8 @@ import {
 import type { BoardOrientation, EngineLine, ScanBoardResponse } from '../types/chess';
 import { formatEvalLabel, getSquareCoords } from '../utils/chessHelpers';
 import { renderPipCanvas } from '../utils/pipOverlay';
+import { apiEndpoint, getApiBaseUrl, saveApiBaseUrl } from '../utils/api';
+import { ScreenWatch } from '../utils/screenWatch';
 
 type CaptureSource = 'camera' | 'screen';
 
@@ -106,6 +109,11 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
   const [lastSummary, setLastSummary] = useState<string | null>(null);
   const [isPipActive, setIsPipActive] = useState(false);
 
+  const isAndroidNative = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => getApiBaseUrl());
+  const [nativeWatchActive, setNativeWatchActive] = useState(false);
+  const [apiUrlSaved, setApiUrlSaved] = useState(false);
+
   const canScreenShare =
     typeof navigator !== 'undefined' &&
     typeof navigator.mediaDevices?.getDisplayMedia === 'function';
@@ -181,7 +189,7 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
     lastScanTimeRef.current = Date.now();
 
     try {
-      const res = await fetch('/api/scan-board', {
+      const res = await fetch(apiEndpoint('/api/scan-board'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -211,6 +219,45 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
     }
   }, [cropSquare, onDetectedPosition, perspectiveHint]);
 
+  const handleSaveApiUrl = () => {
+    try {
+      const saved = saveApiBaseUrl(apiBaseUrl);
+      setApiBaseUrl(saved);
+      setApiUrlSaved(true);
+      setErrorMsg(null);
+    } catch (err) {
+      setApiUrlSaved(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save server URL.');
+    }
+  };
+
+  const handleStartNativeWatch = async () => {
+    try {
+      const serverUrl = saveApiBaseUrl(apiBaseUrl);
+      setApiBaseUrl(serverUrl);
+      setErrorMsg(null);
+      setWatchStatus('Requesting Android screen capture permission...');
+      await ScreenWatch.start({ serverUrl, perspectiveHint });
+      setNativeWatchActive(true);
+      setWatchStatus('Android screen watch active');
+    } catch (err) {
+      setNativeWatchActive(false);
+      const message = err instanceof Error ? err.message : 'Could not start Android screen watch.';
+      setErrorMsg(message);
+      setWatchStatus('Screen watch not started');
+    }
+  };
+
+  const handleStopNativeWatch = async () => {
+    try {
+      await ScreenWatch.stop();
+      setNativeWatchActive(false);
+      setWatchStatus('Screen watch stopped');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not stop screen watch.');
+    }
+  };
+
   const startLiveCapture = async (targetSource: CaptureSource) => {
     stopStream();
     setErrorMsg(null);
@@ -222,7 +269,7 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       if (targetSource === 'screen') {
         if (!canScreenShare) {
           setScreenNotice(
-            'Mobile browsers (and embedded preview frames) do not allow web apps to record your screen directly. Use Camera AR to point at another screen/board, tap Quick Screenshot below, or copy the link into a standalone desktop Chrome tab.'
+            'This browser cannot capture its own Android screen. Install the RookSight Android APK and use its native Screen Watch control, or use Camera AR / Quick Screenshot.'
           );
           return;
         }
@@ -479,6 +526,38 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
       </div>
 
       {/* Source Switcher + Start / Stop */}
+      {isAndroidNative && (
+        <div className="rounded-xl border border-slate-700 bg-slate-950/70 p-3.5 space-y-2.5">
+          <div>
+            <p className="text-xs font-semibold text-slate-100">Hosted RookSight server</p>
+            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+              The APK contains the chess engine, but board recognition runs on your hosted RookSight server. Enter the website's HTTPS origin (for example, https://your-app.example), not a page path.
+            </p>
+          </div>
+          <input
+            type="url"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={apiBaseUrl}
+            onChange={(event) => {
+              setApiBaseUrl(event.target.value);
+              setApiUrlSaved(false);
+            }}
+            placeholder="https://your-rooksight-server"
+            className="w-full min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-emerald-500"
+          />
+          <button
+            type="button"
+            onClick={handleSaveApiUrl}
+            className="min-h-[40px] w-full rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-100"
+          >
+            {apiUrlSaved ? 'Server URL Saved' : 'Save Server URL'}
+          </button>
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-2">
         <button
           type="button"
@@ -493,18 +572,34 @@ export const LiveOverlay: React.FC<LiveOverlayProps> = ({
           <span>{isStreaming && source === 'camera' ? 'Restart Camera' : 'Camera AR'}</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => startLiveCapture('screen')}
-          className={`min-h-[48px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 border transition-colors ${
-            isStreaming && source === 'screen'
-              ? 'bg-emerald-500 text-slate-950 border-emerald-400'
-              : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-slate-700'
-          }`}
-        >
-          <Monitor className="w-4 h-4 shrink-0" />
-          <span>Watch Screen</span>
-        </button>
+        {isAndroidNative ? (
+          <button
+            type="button"
+            onClick={nativeWatchActive ? handleStopNativeWatch : handleStartNativeWatch}
+            disabled={!apiBaseUrl.trim()}
+            className={`min-h-[48px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 border transition-colors disabled:opacity-40 ${
+              nativeWatchActive
+                ? 'bg-rose-600 text-white border-rose-500'
+                : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 border-emerald-400'
+            }`}
+          >
+            {nativeWatchActive ? <Square className="w-4 h-4 shrink-0" /> : <Monitor className="w-4 h-4 shrink-0" />}
+            <span>{nativeWatchActive ? 'Stop Screen Watch' : 'Start Screen Watch'}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => startLiveCapture('screen')}
+            className={`min-h-[48px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 border transition-colors ${
+              isStreaming && source === 'screen'
+                ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-slate-700'
+            }`}
+          >
+            <Monitor className="w-4 h-4 shrink-0" />
+            <span>Watch Screen</span>
+          </button>
+        )}
       </div>
 
       <input
