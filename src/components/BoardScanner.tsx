@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { apiEndpoint } from '../utils/api';
 import { Camera, ImagePlus, Loader2, RefreshCw, ScanLine, Upload, X } from 'lucide-react';
 import type { ScanBoardResponse } from '../types/chess';
 
@@ -103,7 +104,7 @@ export const BoardScanner: React.FC<BoardScannerProps> = ({ onScanComplete }) =>
     setPreviewUrl(dataUrl);
 
     try {
-      const res = await fetch('/api/scan-board', {
+      const res = await fetch(apiEndpoint('/api/scan-board'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
