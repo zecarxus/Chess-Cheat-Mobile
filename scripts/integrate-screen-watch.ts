@@ -154,4 +154,34 @@ if (!manifest.includes('android:name=".OverlayService"')) {
   );
 }
 fs.writeFileSync(manifestPath, manifest);
+
+// Capacitor's stock Android shell is Java-only; enable Kotlin for the native
+// MediaProjection service and bridge classes added above.
+const rootGradlePath = path.join(androidRoot, 'build.gradle');
+let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
+if (!rootGradle.includes('kotlin-gradle-plugin')) {
+  rootGradle = rootGradle.replace(
+    "classpath 'com.android.tools.build:gradle:8.7.2'",
+    "classpath 'com.android.tools.build:gradle:8.7.2'\\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24'"
+  );
+}
+fs.writeFileSync(rootGradlePath, rootGradle);
+
+const appGradlePath = path.join(androidRoot, 'app/build.gradle');
+let appGradle = fs.readFileSync(appGradlePath, 'utf8');
+if (!appGradle.includes("apply plugin: 'kotlin-android'")) {
+  appGradle = appGradle.replace(
+    "apply plugin: 'com.android.application'",
+    "apply plugin: 'com.android.application'\\napply plugin: 'kotlin-android'"
+  );
+}
+if (!appGradle.includes('kotlinOptions')) {
+  const androidBlockEnd = appGradle.indexOf('\\n}\\n\\nrepositories');
+  if (androidBlockEnd < 0) throw new Error('Could not locate the Android Gradle block.');
+  appGradle = appGradle.slice(0, androidBlockEnd) +
+    "\\n    kotlinOptions { jvmTarget = '21' }" +
+    appGradle.slice(androidBlockEnd);
+}
+fs.writeFileSync(appGradlePath, appGradle);
+
 console.log('Integrated native Android MediaProjection screen watch into Capacitor app.');
