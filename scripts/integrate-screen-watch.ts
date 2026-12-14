@@ -99,7 +99,9 @@ class ScreenWatchPlugin : Plugin() {
             } else {
                 context.startService(serviceIntent)
             }
-            call.resolve(JSObject().put("started", true))
+            val resultPayload = JSObject()
+            resultPayload.put("started", true)
+            call.resolve(resultPayload)
         } catch (error: Exception) {
             call.reject("Could not start screen watch: \${error.message}", error)
         }
@@ -108,7 +110,9 @@ class ScreenWatchPlugin : Plugin() {
     @PluginMethod
     fun stop(call: PluginCall) {
         context.stopService(Intent(context, OverlayService::class.java))
-        call.resolve(JSObject().put("stopped", true))
+        val resultPayload = JSObject()
+        resultPayload.put("stopped", true)
+        call.resolve(resultPayload)
     }
 }
 `;
