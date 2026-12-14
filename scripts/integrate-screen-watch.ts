@@ -119,7 +119,7 @@ class ScreenWatchPlugin : Plugin() {
 
 fs.writeFileSync(path.join(packageDir, 'ScreenWatchPlugin.kt'), plugin);
 
-const mainActivity = \`package com.rooksight.mobile
+const mainActivity = `package com.rooksight.mobile
 
 import android.os.Bundle
 import com.getcapacitor.BridgeActivity
@@ -130,7 +130,7 @@ class MainActivity : BridgeActivity() {
         super.onCreate(savedInstanceState)
     }
 }
-\`;
+`;
 fs.rmSync(path.join(packageDir, 'MainActivity.java'), { force: true });
 fs.writeFileSync(path.join(packageDir, 'MainActivity.kt'), mainActivity);
 
